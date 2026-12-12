@@ -62,3 +62,15 @@ extern "C" void sx_render(float* output, int frames) {
     if (!sunvox_render_piece_of_sound(&block, &engine) || block.silence)
         memset(output, 0, sizeof(float) * 2 * frames);
 }
+
+extern "C" void sx_set_looping(bool enabled) {
+    engine.stop_at_the_end_of_proj = !enabled;
+}
+
+extern "C" void sx_restart() {
+    sunvox_play(0, true, -1, &engine);
+}
+
+extern "C" bool sx_finished() {
+    return engine.playing == 0;
+}

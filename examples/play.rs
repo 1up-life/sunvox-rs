@@ -1,6 +1,6 @@
 #[cfg(target_family = "wasm")]
 fn main() {
-    panic!("The Ganymede example needs a native audio device.");
+    panic!("The playback example needs a native audio device.");
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -27,10 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         // Leave headroom for peaks above full scale in the project.
                         if channels == 1 {
-                            frame[0] = T::from_sample(0.375 * (left + right));
+                            frame[0] = T::from_sample((0.375 * (left + right)).clamp(-1.0, 1.0));
                         } else {
-                            frame[0] = T::from_sample(0.75 * left);
-                            frame[1] = T::from_sample(0.75 * right);
+                            frame[0] = T::from_sample((0.75 * left).clamp(-1.0, 1.0));
+                            frame[1] = T::from_sample((0.75 * right).clamp(-1.0, 1.0));
                             frame[2..].fill(T::EQUILIBRIUM);
                         }
                     }
@@ -41,6 +41,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     }
 
+    let path = std::env::args_os().nth(1);
+    let file;
+    let (project, title) = match path {
+        Some(path) => {
+            file = std::fs::read(&path)?;
+            (file.as_slice(), path.to_string_lossy().into_owned())
+        }
+        None => (
+            include_bytes!("ganymede.sunvox").as_slice(),
+            "Ganymede by congusbongus".to_owned(),
+        ),
+    };
     let device = cpal::default_host()
         .default_output_device()
         .ok_or("no output device")?;
@@ -49,7 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if config.channels == 0 {
         return Err("no output channels".into());
     }
-    let player = Player::ganymede(config.sample_rate)?;
+    // SAFETY: use the included demo or a trusted project you created in SunVox.
+    let player = unsafe { Player::from_bytes(project, config.sample_rate)? };
     let stream = match default.sample_format() {
         SampleFormat::F32 => open::<f32>(&device, config, player),
         SampleFormat::I16 => open::<i16>(&device, config, player),
@@ -58,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format => return Err(format!("unsupported audio format {format}").into()),
     }?;
     stream.play()?;
-    println!("Playing Ganymede by congusbongus. Press Enter to stop.");
+    println!("Playing {title}. Press Enter to stop.");
     std::io::stdin().read_line(&mut String::new())?;
     Ok(())
 }

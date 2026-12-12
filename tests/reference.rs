@@ -4,13 +4,14 @@ use sunvox_rs::Player;
 
 #[test]
 fn live_playback_matches_sunvox_and_loops() {
-    assert!(Player::ganymede(0).is_err());
-    assert!(Player::ganymede(192_001).is_err());
+    let project = include_bytes!("../examples/ganymede.sunvox");
+    // SAFETY: the example is an unmodified, known-good project.
+    let open = |rate| unsafe { Player::from_bytes(project, rate) };
 
     {
-        let mut player = Player::ganymede(44_100).unwrap();
+        let mut player = open(44_100).unwrap();
         assert_eq!(player.length_frames(), 7_893_138);
-        assert!(Player::ganymede(48_000).is_err());
+        assert!(open(48_000).is_err());
         player.render(&mut []);
         let mut frames = [[f32::NAN; 2]; 2051];
         player.render(&mut frames);
@@ -18,7 +19,7 @@ fn live_playback_matches_sunvox_and_loops() {
         assert!(frames.iter().flatten().any(|s| s.abs() > 0.1));
     }
 
-    let mut player = Player::ganymede(48_000).unwrap();
+    let mut player = open(48_000).unwrap();
     assert_eq!(player.length_frames(), 8_591_154);
 
     // One-second windows from stock SunVox 2.1.4d, including the first

@@ -2,7 +2,7 @@
 name = "sunvox-rs"
 version = "0.1.0"
 edition = "2024"
-description = "Live stereo playback of Ganymede in Rust with a source-built subset of the SunVox engine"
+description = "Standalone SunVox project playback in Rust with a bundled native synthesis engine"
 license = "MIT"
 repository = "https://github.com/1up-life/sunvox-rs"
 readme = "README.md"

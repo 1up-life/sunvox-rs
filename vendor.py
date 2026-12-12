@@ -1,4 +1,4 @@
-"""Reproduce the playback subset from the official SunVox 2.1.4d SDK."""
+"""Reproduce the native playback sources from the official SunVox 2.1.4d SDK."""
 import hashlib
 from pathlib import Path
 import re
@@ -8,19 +8,10 @@ import zipfile
 DEST = Path(__file__).parent / "vendor"
 SHA256 = "abe851de9d65a10e06673bf33257154591a2ff63ad2bb298488a5941cc5f4057"
 
-# Includes the synths used inside the pad and clap MetaModules.
-MODULES = set("""
-    generator generator2 drumsynth fm2 sampler spectravoice
-    compressor distortion echo eq filter lfo reverb vibrato
-    metamodule multisynth sound2ctl
-""".split())
-
-
 def extract(path, text):
-    # Keep the three module groups and their separator entries.
-    if path == "lib_sunvox/sunvox_engine.cpp":
-        text = re.sub(r"^    &psynth_(\w+),\n",
-                      lambda m: m[0] if m[1] in MODULES else "", text, flags=re.M)
+    if path.endswith("/psynths_gpio.cpp"):
+        # Use the upstream no-hardware implementation on every platform.
+        text = text.replace("#ifdef OS_LINUX", "#if 0")
     if path == "lib_sunvox/sunvox_engine_load_proj.cpp":
         # Drop the fallback MIDI and XM importers.
         text = text[:text.index('#include "midi_file/')] + text[text.index("static bool check_signature"):]
@@ -72,10 +63,15 @@ def main(archive):
         "", "_net", "_dsp", "_strings", "_gui_utils", "_freq_table",
         "s_adsr", "s_dc_blocker", "s_metamodule", "s_sampler"))
     files.extend(f"lib_sunvox/psynth/psynth_{name}.cpp" for name in ("net", "strings", "dsp"))
-    # FMX and Reverb also use the envelope and DC filter helpers.
-    files.extend(f"lib_sunvox/psynth/psynths_{name}.cpp"
-                 for name in sorted(MODULES | {"adsr", "dc_blocker"}))
     with zipfile.ZipFile(archive) as sdk:
+        # Include every registered synth and effect, plus the Vorbis decoder.
+        for entry in sdk.namelist():
+            path = entry.removeprefix("sunvox_lib/")
+            if path.startswith("lib_sunvox/psynth/psynths_") and path.endswith(".cpp"):
+                files.append(path)
+            if path.startswith("lib_vorbis/tremor/") and path.endswith((".c", ".h", "/COPYING")):
+                files.append(path)
+        files.append("lib_sunvox/psynth/psynths_vorbis_player.h")
         files.extend(f.removeprefix("sunvox_lib/") for f in sdk.namelist()
                      if f.startswith("sunvox_lib/sunvox_lib/docs/license/") and f.endswith(".txt"))
         for path in files:
