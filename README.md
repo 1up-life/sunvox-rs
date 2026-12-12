@@ -5,7 +5,7 @@ Render SunVox projects as stereo audio in Rust. The crate builds the native [Sun
 ## Use in a Rust project
 
 ```sh
-cargo add sunvox-rs
+cargo add sunvox-rs --git https://github.com/1up-life/sunvox-rs.git --tag v0.1.0
 ```
 
 Use **trusted projects only**. The loader checks the file signature and outer block sizes. The native engine assumes valid patterns, samples and module data, so loading a project requires an unsafe call. Do not pass untrusted uploads to it.
