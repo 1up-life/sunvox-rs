@@ -1,0 +1,17 @@
+[package]
+name = "sunvox-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Live stereo playback of Ganymede in Rust with a source-built subset of the SunVox engine"
+license = "MIT"
+repository = "https://github.com/1up-life/sunvox-rs"
+readme = "README.md"
+keywords = ["sunvox", "tracker", "synthesizer", "audio", "music"]
+categories = ["multimedia::audio"]
+links = "sunvox_player"
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+cpal = "0.18"
