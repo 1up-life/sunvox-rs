@@ -1,5 +1,9 @@
 # sunvox-rs
 
+The [standalone Rust crate](rust/README.md) plays Ganymede and the default FM and Kicker projects on native targets and WebAssembly. Matsuba uses this crate through a sibling path. See its compatibility notes before importing other projects.
+
+## Legacy native player and reference engine
+
 Render SunVox projects as stereo audio in Rust. The crate builds the native [SunVox engine](https://warmplace.ru/soft/sunvox/sunvox_lib.php) from source. You supply the project bytes, sample rate and output buffers. No separate SunVox installation or audio device is required.
 
 ## Use in a Rust project
