@@ -13,7 +13,7 @@ fn saved_and_automated_patch_volume_is_local_and_resets() {
         changed.splice(link..link, saved);
         // Restore original gain with a controller event on the second row.
         changed[72..80].copy_from_slice(&[0, 0, 2, 0, 0, 1, 0, 0]);
-        changed[78..80].copy_from_slice(&((default * 128) as u16).to_le_bytes());
+        changed[78..80].copy_from_slice(&u16::try_from(default * 128).unwrap().to_le_bytes());
         let mut automated = Project::load(&changed).unwrap().into_samples();
         let mut original = Project::load(project).unwrap().into_samples();
         let mut start = vec![];

@@ -82,23 +82,26 @@ fn stereo_levels_and_first_differences_through_the_loop() {
     }
 }
 
-fn field(data: &[u8], tag: &[u8; 4]) -> usize {
-    data.windows(4).position(|s| s == tag).unwrap() + 8
-}
-
 #[test]
 fn bad_links_samples_controllers_and_nested_projects_are_recoverable() {
-    let link = field(SONG, b"SLNK");
-    let sample = field(SONG, b"CHFF");
-    let mapping = field(SONG, b"CHFR");
-    let first = field(SONG, b"CVAL");
+    let field = |data: &[u8], tag: [u8; 4]| {
+        data.windows(4)
+            .position(|s| s == tag)
+            .unwrap()
+            .checked_add(8)
+            .unwrap()
+    };
+    let link = field(SONG, *b"SLNK");
+    let sample = field(SONG, *b"CHFF");
+    let mapping = field(SONG, *b"CHFR");
+    let first = field(SONG, *b"CVAL");
     let nested = SONG
         .windows(8)
         .skip(8)
         .position(|x| x == b"SVOX\0\0\0\0")
         .unwrap()
         + 8;
-    let child_link = nested + field(&SONG[nested..], b"SLNK");
+    let child_link = nested + field(&SONG[nested..], *b"SLNK");
     for (at, n) in [
         (link, 8),
         (link, 99),

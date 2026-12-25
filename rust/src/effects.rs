@@ -1,4 +1,4 @@
-//! Stateful stereo effects for the supported SunVox graph presets.
+//! Stateful stereo effects for the supported `SunVox` graph presets.
 //! Storage is provisioned when opening the graph, never on a control event.
 mod delay;
 mod dynamics;
@@ -15,7 +15,7 @@ use tone::{Eq, Filter};
 type Stereo = [f32; 2];
 type Values = [u32; 15];
 fn gain(value: u32) -> f32 {
-    value as f32 / 256.0
+    crate::dsp::sample(value) / 256.0
 }
 
 #[derive(Clone, Copy)]
@@ -38,7 +38,7 @@ enum Processor {
     Reverb(Box<Reverb>),
 }
 
-pub(crate) struct Effect {
+pub struct Effect {
     kind: Kind,
     state: Processor,
     saved: Values,
@@ -50,7 +50,7 @@ pub(crate) struct Effect {
 impl Kind {
     // Saved CVALs are raw units. Pattern controls use a 15-bit fraction
     // of each parameter's range. Delay and LFO units change that range.
-    fn defaults(self) -> &'static [u32] {
+    const fn defaults(self) -> &'static [u32] {
         match self {
             Self::Echo => &[256, 40, 128, 256, 1, 0, 16384, 0, 2000],
             Self::Vibrato => &[256, 16, 256, 0, 0, 0, 0],
@@ -62,7 +62,11 @@ impl Kind {
         }
     }
 
-    fn bounds(self, c: &Values, i: usize) -> (u32, u32) {
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "Each bounds table has one entry per default. Loading enumerates defaults and automation rejects larger indices."
+    )]
+    const fn bounds(self, c: &Values, i: usize) -> (u32, u32) {
         let min = match (self, i) {
             (Self::Vibrato, 2) | (Self::Compressor, 4) | (Self::Distortion, 3) => 1,
             _ => 0,
@@ -107,7 +111,7 @@ impl Kind {
         (min, max)
     }
 
-    fn supported(self, c: &Values) -> bool {
+    const fn supported(self, c: &Values) -> bool {
         match self {
             Self::Filter => c[9] == 0,
             Self::Compressor => c[6] == 0,
@@ -142,11 +146,14 @@ impl Effect {
             return Err(io::Error::new(Unsupported, "Unexpected effect controls"));
         }
         let mut values = [0; 15];
-        values[..defaults.len()].copy_from_slice(defaults);
+        values
+            .split_at_mut(defaults.len())
+            .0
+            .copy_from_slice(defaults);
         for (dest, value) in values.iter_mut().zip(saved) {
-            *dest = *value as u32;
+            *dest = value.cast_unsigned();
         }
-        for (i, &v) in values[..defaults.len()].iter().enumerate() {
+        for (i, &v) in values.iter().take(defaults.len()).enumerate() {
             let (min, max) = kind.bounds(&values, i);
             if !(min..=max).contains(&v) {
                 return Err(io::Error::new(
@@ -182,6 +189,11 @@ impl Effect {
         Ok(result)
     }
 
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "Indices are checked against at most 15 defaults. Dependent indices are 2 or 3. The largest range times 32768 is 44100 × 32768, within u32."
+    )]
     pub(crate) fn control(&mut self, index: usize, value: u16) {
         if index >= self.kind.defaults().len() {
             return;

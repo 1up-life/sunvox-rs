@@ -2,7 +2,7 @@
 use crate::blocks::invalid;
 use std::io::Result;
 
-pub(crate) struct Follower {
+pub struct Follower {
     rate: u32,
     frequency: u32,
     elapsed: u32,
@@ -21,21 +21,25 @@ impl Follower {
         }
         Ok(Self {
             rate,
-            frequency: frequency as u32,
+            frequency: frequency.cast_unsigned(),
             elapsed: 0,
             peak: 0.,
-            low: lo as f32 / 32768.,
-            high: hi as f32 / 32768.,
+            low: crate::dsp::sample(lo) / 32768.,
+            high: crate::dsp::sample(hi) / 32768.,
             value: 0.,
         })
     }
-    pub fn reset(&mut self) {
+    pub const fn reset(&mut self) {
         self.elapsed = 0;
         self.peak = 0.;
         self.value = 0.;
     }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "The accumulator stays below rate ≤ 192000, advances by at most 16384 and subtracts rate only after crossing it."
+    )]
     pub fn frame(&mut self, input: [f32; 2]) -> f32 {
-        self.peak = self.peak.max(((input[0] + input[1]) * 0.5).abs());
+        self.peak = self.peak.max(crate::dsp::average(input[0], input[1]).abs());
         self.elapsed += self.frequency;
         if self.elapsed >= self.rate {
             self.elapsed -= self.rate;
@@ -46,7 +50,7 @@ impl Follower {
     }
 }
 
-pub(crate) struct Modulator {
+pub struct Modulator {
     rate: u32,
     frequency: u32,
     phase: u32,
@@ -63,23 +67,30 @@ impl Modulator {
         }
         Ok(Self {
             rate,
-            frequency: hz as u32,
+            frequency: hz.cast_unsigned(),
             phase: 0,
             seed: 1,
             level: 0.,
         })
     }
-    pub fn reset(&mut self) {
+    pub const fn reset(&mut self) {
         self.phase = 0;
         self.seed = 1;
         self.level = 0.;
     }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "The accumulator stays below rate ≤ 192000, advances by at most 16384 and subtracts rate only after crossing it."
+    )]
     pub fn frame(&mut self, input: [f32; 2], depth: f32) -> [f32; 2] {
         self.phase += self.frequency;
         if self.phase >= self.rate {
             self.phase -= self.rate;
-            self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            self.level = self.seed as f32 / u32::MAX as f32;
+            self.seed = self
+                .seed
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            self.level = crate::dsp::sample(self.seed) / crate::dsp::sample(u32::MAX);
         }
         input.map(|x| x * (1. - self.level * depth))
     }

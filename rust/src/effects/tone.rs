@@ -1,4 +1,5 @@
 use super::{Stereo, Values, gain};
+use crate::dsp::sample;
 
 /// State variable section. HQ runs at twice the device rate and integrates
 /// the two sub-samples across each output boundary.
@@ -25,7 +26,7 @@ impl Section {
         if !hq {
             return first;
         }
-        let average = (first + self.previous) * 0.5;
+        let average = crate::dsp::average(first, self.previous);
         self.previous = self.integrate(input, coefficient, damping, mode);
         average
     }
@@ -42,6 +43,10 @@ pub(super) struct Filter {
     volume: f32,
 }
 impl Filter {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "Cutoffs ≤ 14000 fit u32 when squared. All three control targets fit after Q8 scaling."
+    )]
     pub fn configure(&mut self, c: &Values, rate: u32, change: Option<usize>) {
         let curve = |hz: u32| if c[11] == 0 { hz } else { hz * hz / 14000 };
         self.target = [c[0] * 256, curve(c[1]) * 256, c[2] * 256];
@@ -53,14 +58,22 @@ impl Filter {
         }
         self.tune(rate, c[5] < 2);
     }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "Resonance ≤ 1530 and cutoff ≤ 14000. With rate ≥ 44100 the bin is below 5202 and both products fit u32."
+    )]
     fn tune(&mut self, rate: u32, hq: bool) {
         let [volume, cutoff, resonance] = self.current.map(|v| v / 256);
         self.volume = gain(volume);
-        self.damping = (1536 - resonance) as f32 / 1024.;
+        self.damping = sample(1536 - resonance) / 1024.;
         let hz = if hq { cutoff } else { cutoff & !1 };
         let bin = hz * 16384 / rate;
-        self.coefficient = (bin * 6433 / 32768).min(1023) as f32 / 1024.;
+        self.coefficient = sample((bin * 6433 / 32768).min(1023)) / 1024.;
     }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "The Q8 current and step are each at most 14000 × 256. Their sum fits u32."
+    )]
     fn slew(&mut self, c: &Values, rate: u32) {
         self.countdown = rate / 200;
         for ((current, target), range) in self
@@ -74,6 +87,11 @@ impl Filter {
         }
         self.tune(rate, c[5] < 2);
     }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "A zero countdown reloads to rate / 200 ≥ 220 before decrement. Stage index is validated at 0–3 and both mixes are stereo."
+    )]
     pub fn frame(&mut self, input: Stereo, c: &Values, rate: u32) -> Stereo {
         if self.current != self.target {
             if self.countdown == 0 {
@@ -84,7 +102,7 @@ impl Filter {
         let dry = if c[5] & 1 != 0 { [input[0]; 2] } else { input };
         let mut wet = dry;
         if c[7] > 0 {
-            let last = c[12] as usize;
+            let last = crate::dsp::frames(c[12]);
             for (i, stage) in self.stages[..=last].iter_mut().enumerate() {
                 let q = if i == last { self.damping } else { 1.5 };
                 for (section, sample) in stage.iter_mut().zip(&mut wet) {
@@ -127,13 +145,17 @@ pub(super) struct Eq {
 impl Eq {
     pub fn new(rate: u32) -> Self {
         let coefficients = [1000., 5000.]
-            .map(|hz| (2. * (std::f64::consts::PI * hz / f64::from(rate)).sin()) as f32);
+            .map(|hz| sample(2. * (std::f64::consts::PI * hz / f64::from(rate)).sin()));
         Self {
             coefficients,
             channels: Default::default(),
         }
     }
     pub fn frame(&mut self, input: Stereo, c: &Values) -> Stereo {
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "The two output channels correspond one-to-one with the stereo input and filter state."
+        )]
         std::array::from_fn(|i| {
             let x = if c[3] == 1 { input[0] } else { input[i] };
             let [low, mid, high] = self.channels[i].split(x, self.coefficients);

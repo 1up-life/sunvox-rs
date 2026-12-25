@@ -13,7 +13,7 @@ enum Voice {
     Fm(Fm),
     Kick(Kicker),
 }
-pub(crate) struct Mono {
+pub struct Mono {
     fm: bool,
     voice: Option<Voice>,
     lane: usize,
@@ -42,7 +42,7 @@ impl Mono {
         })
     }
 
-    pub fn reset(&mut self) {
+    pub const fn reset(&mut self) {
         self.voice = None;
         self.volume = self.saved;
     }
@@ -68,7 +68,7 @@ impl Mono {
     }
 
     pub fn frame(&mut self) -> [f32; 2] {
-        let gain = self.volume as f32;
+        let gain = crate::dsp::sample(self.volume);
         match &mut self.voice {
             Some(Voice::Fm(v)) => v.frame().map(|x| x * (gain / 128.)),
             Some(Voice::Kick(v)) => v.frame().map(|x| x * (gain / 256.)),

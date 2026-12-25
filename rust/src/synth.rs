@@ -5,7 +5,10 @@ mod bass;
 mod drums;
 mod spectral;
 
-use crate::graph::Module;
+use crate::{
+    dsp::{frames, sample},
+    graph::Module,
+};
 use std::io::{Error, ErrorKind, Result};
 
 const FIXED_RATE: u32 = 44_100;
@@ -77,12 +80,12 @@ fn amplitude(velocity: u8) -> f32 {
     if velocity == 0 {
         1.
     } else {
-        f32::from(velocity.min(129) - 1) / 128.
+        (f32::from(velocity.min(129)) - 1.) / 128.
     }
 }
 
-fn random(seed: &mut u32) -> u32 {
-    *seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+const fn random(seed: &mut u32) -> u32 {
+    *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
     (*seed >> 16) & 32767
 }
 
@@ -90,7 +93,32 @@ fn tuning(key: f32) -> f64 {
     8363. * ((f64::from(key) - 49.) / 12.).exp2()
 }
 
+impl Patch {
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "The 16-bit position plus at most 16384 fits usize. Masks match the loaded 32-sample waveform, 32768 noise entries or power-of-two spectrum."
+    )]
+    fn read_wave(&self, pos: usize) -> [f32; 2] {
+        if self.kind == Kind::Spectrum {
+            let read = |i: usize| self.wave[i & (self.wave.len() - 1)];
+            [read(pos), read(pos + self.wave.len() / 2)]
+        } else if self.values[1] == 3 {
+            let offset = if self.values[6] == 0 { 16384 } else { 0 };
+            [pos, pos + offset].map(|i| f32::from(self.noise[i & 32767]) / 128.)
+        } else {
+            [self.wave[(pos >> 2) & 31]; 2]
+        }
+    }
+}
+
 impl Voice {
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Keys 1–120 and nonnegative detune ratios give nonnegative increments within u32. The phase grid discards the fractional part."
+    )]
     fn tune(&mut self, p: &Patch, note: f32) {
         if !note.is_finite() {
             return;
@@ -111,7 +139,7 @@ impl Voice {
         let phase_step = |f: f64| ((f.floor() * f64::from(UNIT) / rate) as u32) & !3;
         self.step[0] = phase_step(freq);
         if p.kind == Kind::Analog && c[8] != 1000 {
-            self.step[1] = phase_step(freq * (f64::from(c[8] - 1000) / 768.).exp2());
+            self.step[1] = phase_step(freq * ((f64::from(c[8]) - 1000.) / 768.).exp2());
         }
     }
     fn advance(&mut self) {
@@ -124,41 +152,35 @@ impl Voice {
         let c = &p.values;
         let (mut signal, volume, pan) = match p.kind {
             Kind::Drums => drums::render(self, c)?,
-            Kind::Bass => ([bass::render(self, p)?; 2], c[0] as f32 / 32768., c[1]),
-            Kind::Analog => ([analog::render(self, p)?; 2], c[0] as f32 / 256., c[2]),
+            Kind::Bass => ([bass::render(self, p)?; 2], sample(c[0]) / 32768., c[1]),
+            Kind::Analog => ([analog::render(self, p)?; 2], sample(c[0]) / 256., c[2]),
             Kind::Generator | Kind::Spectrum => {
-                let attack =
-                    (p.hz * c[if p.kind == Kind::Generator { 3 } else { 2 }] as u32 / 256).max(1);
-                let release =
-                    (p.hz * c[if p.kind == Kind::Generator { 4 } else { 3 }] as u32 / 256).max(1);
-                let sustain = c[if p.kind == Kind::Generator { 7 } else { 6 }] != 0;
+                let (attack, release, sustain) = if p.kind == Kind::Generator {
+                    (c[3], c[4], c[7])
+                } else {
+                    (c[2], c[3], c[6])
+                };
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "Envelope times are validated at 0–512 and rate ≤ 192000, so the product fits u32."
+                )]
+                let duration = |value: i32| sample((p.hz * value.cast_unsigned() / 256).max(1));
                 let env = self.amp.next(
-                    1. / attack as f32,
-                    1. / release as f32,
-                    sustain,
+                    1. / duration(attack),
+                    1. / duration(release),
+                    sustain != 0,
                     self.released.is_some(),
                 );
                 if self.amp.done() {
                     return None;
                 }
-                if p.kind == Kind::Generator {
-                    let pos = (self.phase[0] >> 16) as usize;
-                    let value = if c[1] == 3 {
-                        let offset = if c[6] == 0 { 16384 } else { 0 };
-                        [pos, pos + offset].map(|i| p.noise[i & 32767] as f32 / 128.)
-                    } else {
-                        [p.wave[(pos >> 2) & 31]; 2]
-                    };
-                    (value, env * c[0] as f32 / 256., c[2])
+                let pos = frames(self.phase[0] >> 16);
+                let pan = if p.kind == Kind::Generator {
+                    c[2]
                 } else {
-                    let pos = (self.phase[0] >> 16) as usize;
-                    let read = |i: usize| p.wave[i & (p.wave.len() - 1)];
-                    (
-                        [read(pos), read(pos + p.wave.len() / 2)],
-                        env * c[0] as f32 / 256.,
-                        c[1],
-                    )
-                }
+                    c[1]
+                };
+                (p.read_wave(pos), env * sample(c[0]) / 256., pan)
             }
         };
         self.advance();
@@ -167,13 +189,13 @@ impl Voice {
         } else {
             volume * self.level
         };
-        signal[0] *= gain * ((256 - pan) as f32 / 128.).clamp(0., 1.);
-        signal[1] *= gain * (pan as f32 / 128.).clamp(0., 1.);
+        signal[0] *= gain * ((256. - sample(pan)) / 128.).clamp(0., 1.);
+        signal[1] *= gain * (sample(pan) / 128.).clamp(0., 1.);
         Some(signal)
     }
 }
 
-pub(crate) struct Synth {
+pub struct Synth {
     patch: Patch,
     initial: Controls,
     voices: Vec<Voice>,
@@ -186,10 +208,7 @@ pub(crate) struct Synth {
 }
 
 impl Synth {
-    pub(crate) fn new(module: &Module, rate: u32, _bpm: u32) -> Result<Self> {
-        if !(8000..=192000).contains(&rate) {
-            return Err(unsupported("invalid synthesis rate"));
-        }
+    fn controls(module: &Module) -> Result<(Kind, Controls, usize)> {
         let (kind, count, poly) = match module.kind.as_str() {
             "FMX" => (Kind::Bass, 119, 3),
             "Analog generator" => (Kind::Analog, 22, 16),
@@ -204,11 +223,22 @@ impl Synth {
             return Err(unsupported("unsupported synthesizer controls"));
         }
         let mut c = [0; 119];
-        c[..count].copy_from_slice(&module.controls);
-        let limit = c[poly] as usize;
+        c.split_at_mut(count).0.copy_from_slice(&module.controls);
+        let limit = c
+            .get(poly)
+            .and_then(|&n| usize::try_from(n).ok())
+            .ok_or_else(|| unsupported("unsupported polyphony"))?;
         if !(1..=32).contains(&limit) {
             return Err(unsupported("unsupported polyphony"));
         }
+        Ok((kind, c, limit))
+    }
+
+    pub(crate) fn new(module: &Module, rate: u32, _bpm: u32) -> Result<Self> {
+        if !(8000..=192_000).contains(&rate) {
+            return Err(unsupported("invalid synthesis rate"));
+        }
+        let (kind, c, limit) = Self::controls(module)?;
         let mut wave = Vec::new();
         let mut options = [0; 15];
         match kind {
@@ -220,7 +250,7 @@ impl Synth {
                     || c[11] > 1530
                     || c[8] > 2000
                     || c[10] > 14000
-                    || [3, 4, 13, 14].into_iter().any(|i| c[i] > 256)
+                    || [c[3], c[4], c[13], c[14]].into_iter().any(|v| v > 256)
                 {
                     return Err(unsupported("unsupported Analog generator settings"));
                 }
@@ -228,7 +258,7 @@ impl Synth {
                     if flags.len() > options.len() {
                         return Err(unsupported("unsupported oscillator options"));
                     }
-                    options[..flags.len()].copy_from_slice(flags);
+                    options.split_at_mut(flags.len()).0.copy_from_slice(flags);
                 }
             }
             Kind::Generator => {
@@ -241,20 +271,22 @@ impl Synth {
                         .get(&0)
                         .filter(|b| b.len() == 32)
                         .ok_or_else(|| unsupported("missing Generator waveform"))?;
-                    wave.extend(bytes.iter().map(|b| f32::from(*b as i8) / 128.));
+                    wave.extend(bytes.iter().map(|b| f32::from(b.cast_signed()) / 128.));
                 }
             }
             Kind::Bass => wave = bass::prepare(&c)?,
             Kind::Spectrum => wave = spectral::prepare(&module.chunks, &c)?,
             Kind::Drums => {
-                if [4, 5, 6, 8].into_iter().any(|i| c[i] > 256) {
+                if [c[4], c[5], c[6], c[8]].into_iter().any(|v| v > 256) {
                     return Err(unsupported("invalid DrumSynth controls"));
                 }
             }
         }
         let noise = if matches!(kind, Kind::Analog | Kind::Generator) && c[1] == 3 {
             let mut seed = 12345;
-            (0..32768).map(|_| random(&mut seed) as i8).collect()
+            (0..32768)
+                .map(|_| random(&mut seed).to_le_bytes()[0].cast_signed())
+                .collect()
         } else {
             Vec::new()
         };
@@ -268,7 +300,7 @@ impl Synth {
                 kind,
                 values: c,
                 hz,
-                transpose: module.relative as f32,
+                transpose: sample(module.relative),
                 options,
                 wave,
                 noise,
@@ -277,6 +309,12 @@ impl Synth {
             limit,
             voices: Vec::with_capacity(limit),
             sequence: 0,
+            #[allow(
+                clippy::arithmetic_side_effects,
+                clippy::as_conversions,
+                clippy::cast_possible_truncation,
+                reason = "The rate is 8000–192000 and hz is the rate or 44100. The Q16 ratio is less than six and its numerator fits u64."
+            )]
             stride: (u64::from(hz) * u64::from(UNIT) / u64::from(rate)) as u32,
             fraction: 0,
             prev: [0.; 2],
@@ -301,7 +339,7 @@ impl Synth {
             lane,
             level: amplitude(velocity),
             kick: [32768, 0],
-            random: self.sequence.wrapping_mul(328753),
+            random: self.sequence.wrapping_mul(328_753),
             ..Default::default()
         };
         v.tune(&self.patch, f32::from(note));
@@ -311,7 +349,7 @@ impl Synth {
                     v.phase[0] = random(&mut v.random) | (random(&mut v.random) << 16);
                     v.phase[1] = random(&mut v.random) | (random(&mut v.random) << 16);
                 } else {
-                    v.phase[1] = (self.patch.values[21] as u32) << 5;
+                    v.phase[1] = self.patch.values[21].cast_unsigned() << 5;
                 }
             }
             Kind::Generator => v.phase[0] = 4 << 16,
@@ -322,7 +360,7 @@ impl Synth {
         self.voices.push(v);
     }
 
-    /// MultiSynth can issue a random sample offset just after note-on.
+    /// `MultiSynth` can issue a random sample offset just after note-on.
     /// Derive a repeatable offset from this voice's seed for offline renders.
     pub(crate) fn random_phase(&mut self, lane: usize) {
         if self.patch.kind != Kind::Generator {
@@ -360,14 +398,18 @@ impl Synth {
             }
         }
     }
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "Only the matched indices 0–28 reach the write into 119 controls. Both factors are ≤ 32768, so the product fits i32."
+    )]
     pub(crate) fn control(&mut self, index: usize, value: u16) {
         let max = match (self.patch.kind, index) {
             (Kind::Bass, 28 | 0) => 32768,
             (Kind::Analog, 0 | 2 | 3 | 4) | (Kind::Generator, 0 | 2) | (Kind::Spectrum, 0 | 1) => {
                 256
             }
-            (Kind::Drums, 0) => 512,
-            (Kind::Generator, 3 | 4) => 512,
+            (Kind::Drums, 0) | (Kind::Generator, 3 | 4) => 512,
             _ => return,
         };
         self.patch.values[index] = i32::from(value.min(32768)) * max / 32768;
@@ -385,6 +427,11 @@ impl Synth {
         });
         out
     }
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "Fraction stays below UNIT and stride below 6 × UNIT. Subtraction is guarded and both interpolation endpoints have two channels."
+    )]
     pub(crate) fn frame(&mut self) -> [f32; 2] {
         if self.stride == UNIT {
             if self.next.is_none() {
@@ -406,7 +453,7 @@ impl Synth {
             right = self.source();
         }
         self.next = Some(right);
-        let t = self.fraction as f32;
+        let t = sample(self.fraction);
         std::array::from_fn(|i| (self.prev[i] * (65535. - t) + right[i] * t) / 65536.)
     }
     pub(crate) fn reset(&mut self) {

@@ -117,7 +117,11 @@ fn pad_reverb_has_a_stereo_tail_and_reproducible_reset() {
     };
     let output = impulse(&mut room);
     assert_eq!(output[0], [191. / 256.; 2]);
-    assert!(output[1..].iter().any(|pair| pair[0] != pair[1]));
+    assert!(
+        output[1..]
+            .iter()
+            .any(|pair| (pair[0] - pair[1]).abs() > 0.)
+    );
     assert!(output[15000..].iter().flatten().any(|x| x.abs() > 1e-5));
     room.reset();
     assert_eq!(output, impulse(&mut room));
@@ -149,7 +153,7 @@ fn extreme_automation_stays_finite_and_reset_restores_the_saved_state() {
         "Vibrato",
         "Distortion",
     ] {
-        let mut processor = Effect::from_controls(kind, &[], 192000, 32).unwrap();
+        let mut processor = Effect::from_controls(kind, &[], 192_000, 32).unwrap();
         let first = processor.frame([1., -1.]);
         for value in [u16::MAX, 0, 16384, 32768] {
             for i in 0..=15 {
@@ -166,4 +170,20 @@ fn extreme_automation_stays_finite_and_reset_restores_the_saved_state() {
         processor.reset();
         assert_eq!(processor.frame([1., -1.]), first);
     }
+}
+
+#[test]
+fn bit_reduction_truncates_before_discarding_low_bits() {
+    let mut distortion = effect("Distortion", &[128, 0, 0, 14, 44100, 0]);
+    let unit = 1. / 32768.;
+    // At 14 bits the grid is four Q15 units. A signed shift rounds down,
+    // whereas conversion to the initial Q15 integer rounds toward zero.
+    assert_eq!(
+        distortion.frame([3.75 * unit, -4.75 * unit]),
+        [0., -4. * unit]
+    );
+    assert_eq!(
+        distortion.frame([4.75 * unit, -3.75 * unit]),
+        [4. * unit, -4. * unit]
+    );
 }

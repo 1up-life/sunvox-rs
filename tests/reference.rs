@@ -13,7 +13,7 @@ fn live_playback_matches_sunvox_and_loops() {
         assert_eq!(player.length_frames(), 7_893_138);
         assert!(open(48_000).is_err());
         player.render(&mut []);
-        let mut frames = [[f32::NAN; 2]; 2051];
+        let mut frames = vec![[f32::NAN; 2]; 2051];
         player.render(&mut frames);
         assert!(frames.iter().flatten().all(|s| s.is_finite()));
         assert!(frames.iter().flatten().any(|s| s.abs() > 0.1));

@@ -1,4 +1,5 @@
 use super::{Stereo, Values, gain};
+use crate::dsp::{frames, sample};
 
 /// Linked stereo compressor. Peak and RMS modes measure one millisecond
 /// at a time, applying a gain ramp to the matching delayed audio.
@@ -18,8 +19,12 @@ pub(super) struct Compressor {
 impl Compressor {
     pub fn new(rate: u32) -> Self {
         Self {
-            lookahead: vec![[0.; 2]; rate as usize / 1000],
+            lookahead: vec![[0.; 2]; frames(rate) / 1000],
             cursor: 0,
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "The maximum rate is 192000, so its Q8 representation fits u32."
+            )]
             interval: rate * 256 / 1000,
             clock: 0,
             detector: 0.,
@@ -32,12 +37,12 @@ impl Compressor {
         }
     }
     pub fn configure(&mut self, c: &Values, rate: u32) {
-        let ms = if c[5] == 2 { 1000. / rate as f32 } else { 1. };
+        let ms = if c[5] == 2 { 1000. / sample(rate) } else { 1. };
         let pole = |time: u32| {
             if time == 0 {
                 0.
             } else {
-                (-ms / time as f32).exp()
+                (-ms / sample(time)).exp()
             }
         };
         self.attack = pole(c[3]);
@@ -60,7 +65,7 @@ impl Compressor {
         } else if threshold == 0. {
             0.
         } else {
-            threshold / (threshold + (level - threshold) * (c[2] as f32 / 100.))
+            threshold / (threshold + (level - threshold) * (sample(c[2]) / 100.))
         };
         let retain = if target < self.envelope {
             self.attack
@@ -70,6 +75,11 @@ impl Compressor {
         self.envelope = target + (self.envelope - target) * retain;
         self.envelope * gain(c[0])
     }
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        reason = "Lookahead is 44–192 frames and the cursor wraps at its length. Each detector window resets after at most 192 frames of 256 clock units."
+    )]
     pub fn frame(&mut self, input: Stereo, c: &Values) -> Stereo {
         let peak = input[0].abs().max(input[1].abs());
         if c[5] == 2 {
@@ -90,11 +100,17 @@ impl Compressor {
         if self.clock >= self.interval {
             self.clock -= self.interval;
             let level = if c[5] == 1 {
-                (self.detector / (2 * self.count) as f32).sqrt()
+                (self.detector / sample(2 * self.count)).sqrt()
             } else {
                 self.detector
             };
-            self.step = (self.ratio(level, c) - self.output_gain) / self.lookahead.len() as f32;
+            #[allow(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "Lookahead is at most 192 frames, exactly representable as f32."
+            )]
+            let length = self.lookahead.len() as f32;
+            self.step = (self.ratio(level, c) - self.output_gain) / length;
             self.detector = 0.;
             self.count = 0;
         }
@@ -109,14 +125,23 @@ pub(super) struct Distortion {
     initialized: bool,
 }
 impl Distortion {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "Bit depth is 1–16, clipping is capped at 255 and phase below rate ≤ 192000 advances by at most 44100 before modulo."
+    )]
     pub fn frame(&mut self, input: Stereo, c: &Values, rate: u32) -> Stereo {
         let quantized = input.map(|x| {
             let shift = 16 - c[3];
             if shift == 0 {
                 return x;
             }
+            #[allow(
+                clippy::as_conversions,
+                clippy::cast_possible_truncation,
+                reason = "Bit reduction truncates toward zero on the signed Q15 grid before shifting."
+            )]
             let bits = (x * 32768.) as i32;
-            ((bits >> shift) << shift) as f32 / 32768.
+            sample((bits >> shift) << shift) / 32768.
         });
         if c[4] == 44100 {
             self.held = quantized;
@@ -128,8 +153,8 @@ impl Distortion {
                 self.initialized = true;
             }
         }
-        let clip = (256 - c[2].min(255)) as f32 / 256.;
-        let volume = c[0] as f32 / 128.;
+        let clip = sample(256 - c[2].min(255)) / 256.;
+        let volume = sample(c[0]) / 128.;
         self.held.map(|mut x| {
             if c[2] != 0 {
                 if c[1] == 1 {

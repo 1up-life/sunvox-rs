@@ -1,0 +1,6 @@
+[package]
+name="tranxmit-sunvox"
+version="0.1.0"
+edition="2024"
+license="MIT"
+description="Portable, bounded SunVox pattern playback for sunvox-rs"

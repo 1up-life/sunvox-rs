@@ -4,7 +4,7 @@ The [standalone Rust crate](rust/README.md) plays Ganymede and the default FM an
 
 ## Legacy native player and reference engine
 
-Render SunVox projects as stereo audio in Rust. The crate builds the native [SunVox engine](https://warmplace.ru/soft/sunvox/sunvox_lib.php) from source. You supply the project bytes, sample rate and output buffers. No separate SunVox installation or audio device is required.
+Render `SunVox` projects as stereo audio in Rust. The crate builds the native [SunVox engine](https://warmplace.ru/soft/sunvox/sunvox_lib.php) from source. You supply the project bytes, sample rate and output buffers. No separate `SunVox` installation or audio device is required.
 
 ## Use in a Rust project
 
@@ -46,8 +46,8 @@ cargo run --locked --example play
 ## Build and scope
 
 - A C and C++17 toolchain builds the engine. The listening example uses CPAL. On Debian or Ubuntu, install `pkg-config` and `libasound2-dev` to build the example and tests.
-- The native player accepts 44,100 through 192,000 Hz. SunDog uses process-wide state, so drop the current player before opening another. WebAssembly builds omit the player.
-- The engine includes the SunVox 2.1.4d module registry, MetaModules and the Tremor Vorbis decoder. This playback build disables hardware input and GPIO access, recording, editing, external file access, MIDI and other tracker importers.
+- The native player accepts 44,100 through 192,000 Hz. `SunDog` uses process-wide state, so drop the current player before opening another. WebAssembly builds omit the player.
+- The engine includes the `SunVox` 2.1.4d module registry, `MetaModules` and the Tremor Vorbis decoder. This playback build disables hardware input and GPIO access, recording, editing, external file access, MIDI and other tracker importers.
 
 ## Verification
 
@@ -57,10 +57,22 @@ To reproduce the reference, use the stock SDK with stereo output and `SV_INIT_FL
 
 ## License and credits
 
-The Rust crate and integration code use the [MIT License](https://github.com/1up-life/sunvox-rs/blob/main/LICENSE). The bundled sources retain their original notices. To reproduce them from the official SunVox Library 2.1.4d SDK archive, run `python3 vendor.py /path/to/sunvox_lib-2.1.4d.zip`. The script verifies the archive SHA-256 before extracting and adapting the sources.
+The Rust crate and integration code use the [MIT License](https://github.com/1up-life/sunvox-rs/blob/main/LICENSE). The bundled sources retain their original notices. To reproduce them from the official `SunVox` Library 2.1.4d SDK archive, run `python3 vendor.py /path/to/sunvox_lib-2.1.4d.zip`. The script verifies the archive SHA-256 before extracting and adapting the sources.
 
-Powered by SunVox (modular synth & tracker)
+Powered by `SunVox` (modular synth & tracker)
 
 Copyright (c) 2008 - 2026, Alexander Zolotov <nightradio@gmail.com>, WarmPlace.ru
 
 Include the [SunVox license](https://github.com/1up-life/sunvox-rs/blob/main/vendor/lib_sunvox/LICENSE), [SunDog license](https://github.com/1up-life/sunvox-rs/blob/main/vendor/lib_sundog/docs/license/sundog.txt), [region code notices](https://github.com/1up-life/sunvox-rs/blob/main/vendor/lib_sundog/docs/license/devrgn.txt), [Tremor license](https://github.com/1up-life/sunvox-rs/blob/main/vendor/lib_vorbis/tremor/COPYING) and [all SDK notice files](https://github.com/1up-life/sunvox-rs/tree/main/vendor/sunvox_lib/docs/license/) with distributions.
+
+## Rust lint checks
+
+Run `bash scripts/preflight.sh rust-lint` with Rust 1.99.0 and Clippy installed via rustup. The checks cover the native and pure Rust crates, plus the portable crate when present.
+The checks cover the workspace, all targets and all features. Compiler warnings,
+Clippy warnings, pedantic findings and 13 selected restrictions block preflight.
+Nursery suggestions are reported separately and may remain open.
+
+Keep the four exceptions in `clippy.toml` limited to tests. Preserve behavior
+when fixing findings. If a lint misses a proven invariant, scope the exception
+to that lint and the smallest relevant item, and document the reason in code.
+Blanket suppressions are prohibited.

@@ -10,7 +10,7 @@ use std::{
     io::{Error, ErrorKind, Result},
 };
 
-pub(crate) const MAX_LANES: usize = 256;
+pub const MAX_LANES: usize = 256;
 const MAX_LINES: usize = 65_536;
 const MAX_PATTERNS: usize = 4096;
 const MAX_CELLS: usize = 262_144;
@@ -102,20 +102,18 @@ fn parse<'a>(group: &[Block<'a>], modules: &[bool]) -> Result<Option<Pattern<'a>
             .map_err(|_| invalid("Negative SunVox pattern reference"))?;
         Source::Clone(parent)
     } else {
-        let lines = number(b"PLIN", 0)?;
-        let width = number(b"PCHN", 0)?;
-        if !(1..=MAX_LINES as i32).contains(&lines) || !(1..=32).contains(&width) || flags & 1 != 0
-        {
-            return Err(invalid(
-                "Invalid SunVox pattern dimensions or missing clone parent",
-            ));
+        let dimensions = || invalid("Invalid SunVox pattern dimensions or missing clone parent");
+        let lines = usize::try_from(number(b"PLIN", 0)?).map_err(|_| dimensions())?;
+        let width = usize::try_from(number(b"PCHN", 0)?).map_err(|_| dimensions())?;
+        if !(1..=MAX_LINES).contains(&lines) || !(1..=32).contains(&width) || flags & 1 != 0 {
+            return Err(dimensions());
         }
         let data = fields
             .get(b"PDTA")
             .ok_or_else(|| invalid("Missing SunVox pattern data"))?;
         let (cells, rest) = data.as_chunks::<8>();
         if !rest.is_empty()
-            || cells.len() != lines as usize * width as usize
+            || Some(cells.len()) != lines.checked_mul(width)
             || cells.len() > MAX_CELLS
         {
             return Err(invalid("Invalid SunVox pattern data length"));
@@ -124,8 +122,10 @@ fn parse<'a>(group: &[Block<'a>], modules: &[bool]) -> Result<Option<Pattern<'a>
             if !matches!(note, 0..=120 | 128) || velocity > 129 {
                 return Err(invalid("Invalid or unsupported SunVox note or velocity"));
             }
-            let target = u16::from_le_bytes([lo, hi]) as usize;
-            if target != 0 && (target == 1 || !modules.get(target - 1).copied().unwrap_or(false)) {
+            let target = usize::from(u16::from_le_bytes([lo, hi]));
+            if let Some(slot) = target.checked_sub(1)
+                && (slot == 0 || modules.get(slot) != Some(&true))
+            {
                 return Err(invalid("SunVox pattern references an absent instrument"));
             }
             let value = u16::from_le_bytes([a, b]);
@@ -143,7 +143,7 @@ fn parse<'a>(group: &[Block<'a>], modules: &[bool]) -> Result<Option<Pattern<'a>
         }
         Source::Original(Score {
             cells,
-            width: width as usize,
+            width,
             hold: content_flags & 2 != 0,
         })
     };
@@ -186,24 +186,29 @@ fn arrange(patterns: &[Option<Pattern<'_>>], supertracks: bool) -> Result<Vec<Ro
         budget = budget
             .checked_sub(score.cells.len())
             .ok_or_else(|| invalid("SunVox pattern expansion limit"))?;
-        let end = p.x + (score.cells.len() / score.width) as i64;
+        let too_long = || invalid("SunVox timeline too long");
+        let height = score.cells.chunks_exact(score.width).len();
+        let end =
+            p.x.checked_add(i64::try_from(height).map_err(|_| too_long())?)
+                .ok_or_else(too_long)?;
         if end <= 0 {
             continue;
         }
-        if end > MAX_LINES as i64 {
-            return Err(invalid("SunVox timeline too long"));
+        let end = usize::try_from(end).map_err(|_| too_long())?;
+        if end > MAX_LINES {
+            return Err(too_long());
         }
-        if end as usize > rows.len() {
-            rows.resize_with(end as usize, Row::default);
+        if end > rows.len() {
+            rows.resize_with(end, Row::default);
         }
         if p.flags & 8 != 0 || (solo && p.flags & 16 == 0) {
             continue;
         }
         // Supertrack positions are in 32-unit bands centered on multiples of 32.
         let group = if supertracks {
-            (p.y + 16).div_euclid(32)
+            p.y.checked_add(16).ok_or_else(too_long)?.div_euclid(32)
         } else {
-            id as i64
+            i64::try_from(id).map_err(|_| too_long())?
         };
         for ch in 0..score.width {
             let next = lanes.len();
@@ -211,13 +216,17 @@ fn arrange(patterns: &[Option<Pattern<'_>>], supertracks: bool) -> Result<Vec<Ro
             if lane >= MAX_LANES {
                 return Err(invalid("SunVox lane limit"));
             }
-            for line in p.x.max(0)..end {
-                let row = &mut rows[line as usize];
-                let cell = score.cells[(line - p.x) as usize * score.width + ch];
+            // Align from the end so a negative origin clips only the first cells.
+            let placed = rows.get_mut(..end).ok_or_else(too_long)?;
+            for (row, &cell) in placed
+                .iter_mut()
+                .rev()
+                .zip(score.cells.iter().skip(ch).step_by(score.width).rev())
+            {
                 row.cells.push((lane, cell));
             }
             if !score.hold {
-                rows[end as usize - 1].releases.push(lane);
+                placed.last_mut().ok_or_else(too_long)?.releases.push(lane);
             }
         }
     }
@@ -246,7 +255,11 @@ struct Clock {
 }
 
 impl Clock {
-    fn begin(&mut self, row: &Row) -> Result<()> {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "Tempo is positive, rate ≤ 192000, speed ≤ 32. Adding one row to an hour in 1/256 frames fits in u64."
+    )]
+    fn begin(&mut self, row: &Row) -> Result<u64> {
         for (_, [_, _, _, _, fx, _, lo, hi]) in &row.cells {
             let value = u32::from(u16::from_le_bytes([*lo, *hi]));
             match fx {
@@ -256,12 +269,19 @@ impl Clock {
             }
         }
         self.tick = (u64::from(self.rate) * 60 * 256) / u64::from(self.bpm) / 24;
-        if self.position + self.tick * u64::from(self.speed) > u64::from(self.rate) * 3600 * 256 {
+        let end = self.position + self.tick * u64::from(self.speed);
+        if end > u64::from(self.rate) * 3600 * 256 {
             return Err(invalid("SunVox playback exceeds one hour"));
         }
-        Ok(())
+        Ok(end)
     }
 
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Every scheduled tick lies within a checked row, at most 192000 × 3600 frames even on 32-bit targets."
+    )]
     fn frame(&self, tick: u32) -> usize {
         ((self.position + self.tick * u64::from(tick)) / 256) as usize
     }
@@ -330,7 +350,7 @@ impl Lane {
         {
             emit(delay, module, Kind::Velocity(velocity))?;
         }
-        if ctl != 0 {
+        if let Some(index) = ctl.checked_sub(1) {
             let module = explicit
                 .or(self.module)
                 .ok_or_else(|| invalid("SunVox control without module"))?;
@@ -338,7 +358,7 @@ impl Lane {
                 delay,
                 module,
                 Kind::Control {
-                    index: usize::from(ctl - 1),
+                    index: usize::from(index),
                     value,
                 },
             )?;
@@ -346,6 +366,19 @@ impl Lane {
         let Some(module) = self.module.filter(|_| self.playing) else {
             return Ok(());
         };
+        self.pitch_effect(fx, note, value, clock.speed, |tick, pitch| {
+            emit(tick, module, Kind::Pitch(pitch))
+        })
+    }
+
+    fn pitch_effect(
+        &mut self,
+        fx: u8,
+        note: u8,
+        value: u16,
+        speed: u32,
+        mut emit: impl FnMut(u32, f32) -> Result<()>,
+    ) -> Result<()> {
         match fx {
             3 => {
                 // A portamento note changes the destination without a fresh attack.
@@ -355,13 +388,13 @@ impl Lane {
                 if value != 0 {
                     self.slide = f32::from(value) / 64.;
                 }
-                for tick in 0..clock.speed {
+                for tick in 0..speed {
                     let distance = self.target - self.pitch;
                     if distance == 0. || self.slide == 0. {
                         break;
                     }
                     self.pitch += distance.clamp(-self.slide, self.slide);
-                    emit(tick, module, Kind::Pitch(self.pitch))?;
+                    emit(tick, self.pitch)?;
                 }
             }
             4 => {
@@ -369,10 +402,10 @@ impl Lane {
                     self.vibrato = value;
                 }
                 let [depth, step] = self.vibrato.to_le_bytes();
-                for tick in 0..clock.speed {
+                for tick in 0..speed {
                     let angle = f32::from(self.phase) * std::f32::consts::TAU / 256.;
                     let pitch = self.pitch + angle.sin() * f32::from(depth) / 64.;
-                    emit(tick, module, Kind::Pitch(pitch))?;
+                    emit(tick, pitch)?;
                     self.phase = self.phase.wrapping_add(step);
                 }
                 self.modulated = true;
@@ -383,7 +416,7 @@ impl Lane {
     }
 }
 
-pub(crate) fn compile(
+pub fn compile(
     patterns: &[Vec<Block<'_>>],
     bpm: u32,
     speed: u32,
@@ -409,7 +442,11 @@ pub(crate) fn compile(
         .flatten()
         .filter(|p| matches!(p.source, Source::Original(_)))
         .count();
-    let clones = patterns.iter().flatten().count() - originals;
+    let clones = patterns
+        .iter()
+        .flatten()
+        .filter(|p| matches!(p.source, Source::Clone(_)))
+        .count();
     let rows = arrange(&patterns, supertracks)?;
     if rows.is_empty() && !patterns.is_empty() {
         return Err(invalid("No SunVox pattern reaches the playback range"));
@@ -421,29 +458,43 @@ pub(crate) fn compile(
         position: 0,
         tick: 0,
     };
+    let events = schedule_rows(&rows, &mut clock)?;
+    Ok(Timeline {
+        frames: clock.frame(0),
+        events,
+        lines: rows.len(),
+        originals,
+        clones,
+    })
+}
+
+#[allow(
+    clippy::indexing_slicing,
+    reason = "arrange rejects lane numbers ≥ MAX_LANES before adding cells or releases. Both tables have MAX_LANES entries."
+)]
+fn schedule_rows(rows: &[Row], clock: &mut Clock) -> Result<Vec<Event>> {
     let mut lanes: Vec<Lane> = (0..MAX_LANES).map(|_| Lane::default()).collect();
     let mut events = Vec::new();
-    for line in 0..rows.len() {
-        if line > 0 {
-            for &lane in &rows[line - 1].releases {
-                let voice = &mut lanes[lane];
-                if voice.playing
-                    && let Some(module) = voice.module
-                {
-                    if events.len() >= MAX_EVENTS {
-                        return Err(invalid("SunVox event limit"));
-                    }
-                    events.push(Event {
-                        frame: clock.frame(0),
-                        lane,
-                        module,
-                        kind: Kind::Off,
-                    });
+    let mut releases: &[usize] = &[];
+    for row in rows {
+        for &lane in releases {
+            let voice = &mut lanes[lane];
+            if voice.playing
+                && let Some(module) = voice.module
+            {
+                if events.len() >= MAX_EVENTS {
+                    return Err(invalid("SunVox event limit"));
                 }
-                *voice = Lane::default();
+                events.push(Event {
+                    frame: clock.frame(0),
+                    lane,
+                    module,
+                    kind: Kind::Off,
+                });
             }
+            *voice = Lane::default();
         }
-        let row = &rows[line];
+        releases = &row.releases;
         if row.cells.len() > MAX_LANES {
             return Err(unsupported("Too many simultaneous SunVox tracks"));
         }
@@ -456,20 +507,14 @@ pub(crate) fn compile(
                 ));
             }
         }
-        clock.begin(row)?;
+        let end = clock.begin(row)?;
         let start = events.len();
         for &(lane, cell) in &row.cells {
-            lanes[lane].schedule(lane, cell, &clock, &mut events)?;
+            lanes[lane].schedule(lane, cell, clock, &mut events)?;
         }
         // Delay and pitch automation can interleave events from adjacent channels.
-        events[start..].sort_by_key(|e| e.frame);
-        clock.position += clock.tick * u64::from(clock.speed);
+        events.split_at_mut(start).1.sort_by_key(|e| e.frame);
+        clock.position = end;
     }
-    Ok(Timeline {
-        frames: clock.frame(0),
-        events,
-        lines: rows.len(),
-        originals,
-        clones,
-    })
+    Ok(events)
 }

@@ -1,5 +1,5 @@
 //! Preflight all routes and allocate DSP before the first frame.
-pub(crate) use crate::patch::Module;
+pub use crate::patch::Module;
 use crate::{
     blocks::{Budget, invalid},
     effects::Effect,
@@ -21,14 +21,15 @@ enum Node {
     Sample(Sampler),
     Effect(Box<Effect>),
     Meta(Box<Graph>, usize),
-    Multi(Vec<usize>),
+    Multi,
     Envelope(Follower),
     Lfo(Modulator, usize),
 }
 
-pub(crate) struct Graph {
+pub struct Graph {
     order: Vec<usize>,
     nodes: Vec<Node>,
+    routes: Vec<Vec<usize>>,
     inputs: Vec<Vec<usize>>,
     audio: Vec<Frame>,
     gain: f32,
@@ -36,32 +37,25 @@ pub(crate) struct Graph {
 }
 
 fn validate_event(m: &Module, kind: Kind) -> Result<()> {
+    if let Kind::Control { index, value } = kind {
+        let supported = match m.kind.as_str() {
+            "Filter" | "EQ" | "Vibrato" | "Echo" | "Compressor" | "Distortion" | "Reverb" => {
+                index < m.controls.len()
+            }
+            "FMX" => index == 28,
+            "FM" | "Kicker" => index == 0,
+            _ => false,
+        };
+        return if supported && value <= 32768 {
+            Ok(())
+        } else {
+            Err(invalid(format!("Unsupported {} automation", m.kind)))
+        };
+    }
     match (&*m.kind, kind) {
-        (
-            "FMX",
-            Kind::Control {
-                index: 28,
-                value: 0..=32768,
-            },
-        ) => Ok(()),
-        (
-            "Filter" | "EQ" | "Vibrato" | "Echo" | "Compressor" | "Distortion" | "Reverb",
-            Kind::Control {
-                index,
-                value: 0..=32768,
-            },
-        ) if index < m.controls.len() => Ok(()),
-        (
-            "FM" | "Kicker",
-            Kind::Control {
-                index: 0,
-                value: 0..=32768,
-            },
-        ) => Ok(()),
-        (_, Kind::Control { .. }) => Err(invalid(format!("Unsupported {} automation", m.kind))),
-        ("DrumSynth", Kind::Note { note: 37 | 53, .. } | Kind::Off | Kind::Velocity(_)) => Ok(()),
-        ("FM" | "Kicker", Kind::Note { .. } | Kind::Off) => Ok(()),
-        (
+        ("DrumSynth", Kind::Note { note: 37 | 53, .. } | Kind::Off | Kind::Velocity(_))
+        | ("FM" | "Kicker", Kind::Note { .. } | Kind::Off)
+        | (
             "Analog generator" | "Generator" | "SpectraVoice" | "FMX" | "Sampler" | "MetaModule"
             | "MultiSynth",
             _,
@@ -73,38 +67,32 @@ fn validate_event(m: &Module, kind: Kind) -> Result<()> {
     }
 }
 
-pub(crate) fn validate(modules: &[Module], events: &[Event]) -> Result<()> {
+pub fn validate(modules: &[Module], events: &[Event]) -> Result<()> {
     for e in events {
-        validate_event(&modules[e.module], e.kind)?;
+        let module = modules
+            .get(e.module)
+            .ok_or_else(|| invalid("Missing event module"))?;
+        validate_event(module, e.kind)?;
     }
     Ok(())
 }
 
 impl Graph {
     pub fn build(
-        modules: Vec<Module>,
+        modules: &[Module],
         rate: u32,
         bpm: u32,
         volume: i32,
         budget: &mut Budget,
         depth: usize,
     ) -> Result<Self> {
-        let order = patch::sort(&modules)?;
+        let order = patch::sort(modules)?;
+        let mut routes = Vec::with_capacity(modules.len());
         let mut nodes = Vec::with_capacity(modules.len());
         let mut inputs = Vec::with_capacity(modules.len());
         for (slot, m) in modules.iter().enumerate() {
-            let mut sources = Vec::new();
-            let mut control = None;
-            for &src in &m.inputs {
-                match modules[src].kind.as_str() {
-                    "MultiSynth" if m.kind == "Generator" => (),
-                    "Sound2Ctl" if m.kind == "LFO" && control.is_none() => control = Some(src),
-                    "MultiSynth" | "Sound2Ctl" => {
-                        return Err(invalid("Unsupported control routing"));
-                    }
-                    _ => sources.push(src),
-                }
-            }
+            let (sources, control) = Self::sources(m, modules)?;
+            let mut destinations = Vec::new();
             let targets = || {
                 modules
                     .iter()
@@ -140,42 +128,21 @@ impl Graph {
                     Node::Synth(Box::new(Synth::new(m, rate, bpm)?))
                 }
                 "Sampler" => Node::Sample(Sampler::new(m, rate)?),
-                "MetaModule" => {
-                    let file = budget.read(m.chunk(0)?, depth + 1)?;
-                    let mut children = Module::read_all(&file.modules)?;
-                    let target = m.map_controls(&mut children)?;
-                    if !matches!(
-                        &*children[target].kind,
-                        "Analog generator" | "Generator" | "MultiSynth" | "MetaModule"
-                    ) {
-                        return Err(invalid("Unsupported MetaModule input route"));
-                    }
-                    Node::Meta(
-                        Box::new(Self::build(
-                            children,
-                            rate,
-                            m.controls[3] as u32,
-                            m.controls[0],
-                            budget,
-                            depth + 1,
-                        )?),
-                        target,
-                    )
-                }
+                "MetaModule" => Self::meta(m, rate, budget, depth)?,
                 "MultiSynth" if m.controls == [128, 0, 256, 256, 32768, 0, 0, 256] => {
-                    let routes = targets();
-                    if routes.is_empty()
+                    destinations = targets();
+                    if destinations.is_empty()
                         || m.chunk(0)? != [255; 128]
                         || m.chunk(1)? != [1, 0, 0, 0, 0, 0, 0, 0]
                         || m.chunk(2)?.len() != 257
                         || m.chunk(2)?
                             .iter()
                             .enumerate()
-                            .any(|(i, &v)| v != i.min(255) as u8)
+                            .any(|(i, &v)| usize::from(v) != i.min(255))
                     {
                         return Err(invalid("Unsupported MultiSynth mapping"));
                     }
-                    Node::Multi(routes)
+                    Node::Multi
                 }
                 "LFO" => Node::Lfo(
                     Modulator::new(&m.controls, rate)?,
@@ -193,17 +160,73 @@ impl Graph {
                     )));
                 }
             };
+            routes.push(destinations);
             nodes.push(node);
             inputs.push(sources);
         }
         Ok(Self {
             order,
             nodes,
+            routes,
             inputs,
             audio: vec![[0.; 2]; modules.len()],
-            gain: volume as f32 / 256.,
+            gain: crate::dsp::sample(volume) / 256.,
             rate,
         })
+    }
+
+    fn sources(m: &Module, modules: &[Module]) -> Result<(Vec<usize>, Option<usize>)> {
+        let mut sources = Vec::new();
+        let mut control = None;
+        for &src in &m.inputs {
+            match modules
+                .get(src)
+                .ok_or_else(|| invalid("Missing source module"))?
+                .kind
+                .as_str()
+            {
+                "MultiSynth" if m.kind == "Generator" => (),
+                "Sound2Ctl" if m.kind == "LFO" && control.is_none() => control = Some(src),
+                "MultiSynth" | "Sound2Ctl" => {
+                    return Err(invalid("Unsupported control routing"));
+                }
+                _ => sources.push(src),
+            }
+        }
+        Ok((sources, control))
+    }
+
+    fn meta(m: &Module, rate: u32, budget: &mut Budget, depth: usize) -> Result<Node> {
+        let depth = depth
+            .checked_add(1)
+            .ok_or_else(|| invalid("Excessive SunVox nesting or project size"))?;
+        let file = budget.read(m.chunk(0)?, depth)?;
+        let mut children = Module::read_all(&file.modules)?;
+        let target = m.map_controls(&mut children)?;
+        if !matches!(
+            children
+                .get(target)
+                .ok_or_else(|| invalid("Missing MetaModule target"))?
+                .kind
+                .as_str(),
+            "Analog generator" | "Generator" | "MultiSynth" | "MetaModule"
+        ) {
+            return Err(invalid("Unsupported MetaModule input route"));
+        }
+        let &[volume, _, _, bpm, ..] = m.controls.as_slice() else {
+            return Err(invalid("Incomplete MetaModule controls"));
+        };
+        Ok(Node::Meta(
+            Box::new(Self::build(
+                &children,
+                rate,
+                bpm.cast_unsigned(),
+                volume,
+                budget,
+                depth,
+            )?),
+            target,
+        ))
     }
 
     pub fn reset(&mut self) {
@@ -222,29 +245,30 @@ impl Graph {
         }
     }
 
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "Event slots and MetaModule targets are checked at load. Routes come from enumerating the same fixed node table."
+    )]
     pub fn event(&mut self, slot: usize, lane: usize, kind: Kind) {
-        if let Node::Multi(routes) = &self.nodes[slot] {
-            // MultiSynth feeds only Generator nodes, never another router.
-            for i in 0..routes.len() {
-                let Node::Multi(routes) = &self.nodes[slot] else {
-                    unreachable!()
-                };
-                let dest = routes[i];
-                self.trigger(dest, lane, kind);
+        let routes = &self.routes[slot];
+        if routes.is_empty() {
+            Self::trigger(&mut self.nodes[slot], self.rate, lane, kind);
+        } else {
+            for &dest in routes {
+                let node = &mut self.nodes[dest];
+                Self::trigger(node, self.rate, lane, kind);
                 if matches!(kind, Kind::Note { .. })
-                    && let Node::Synth(voice) = &mut self.nodes[dest]
+                    && let Node::Synth(voice) = node
                 {
                     voice.random_phase(lane);
                 }
             }
-        } else {
-            self.trigger(slot, lane, kind);
         }
     }
 
-    fn trigger(&mut self, slot: usize, lane: usize, kind: Kind) {
-        match &mut self.nodes[slot] {
-            Node::Mono(m) => m.event(kind, lane, self.rate),
+    fn trigger(node: &mut Node, rate: u32, lane: usize, kind: Kind) {
+        match node {
+            Node::Mono(m) => m.event(kind, lane, rate),
             Node::Meta(g, index) => g.event(*index, lane, kind),
             Node::Sample(s) => s.event(lane, kind),
             Node::Synth(s) => match kind {
@@ -256,13 +280,17 @@ impl Graph {
             },
             Node::Effect(e) => {
                 if let Kind::Control { index, value } = kind {
-                    e.control(index, value)
+                    e.control(index, value);
                 }
             }
             _ => (),
         }
     }
 
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "sort validates all input and control edges. Each module has one node, input list and frame, including Output at slot zero."
+    )]
     pub fn frame(&mut self) -> Frame {
         for &slot in &self.order {
             let mut input = [0.; 2];
@@ -284,5 +312,55 @@ impl Graph {
             };
         }
         self.audio[0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_starts_and_releases_generators_on_both_sides_of_its_slot() {
+        let output = Module {
+            kind: "Output".into(),
+            inputs: vec![1, 3],
+            ..Module::default()
+        };
+        let mut router = Module {
+            kind: "MultiSynth".into(),
+            controls: vec![128, 0, 256, 256, 32768, 0, 0, 256],
+            ..Module::default()
+        };
+        router.chunks.insert(0, vec![255; 128]);
+        router.chunks.insert(1, vec![1, 0, 0, 0, 0, 0, 0, 0]);
+        router.chunks.insert(2, (0..=255).chain([255]).collect());
+        let generator = |pan, value| {
+            let mut module = Module {
+                kind: "Generator".into(),
+                controls: vec![256, 4, pan, 0, 0, 1, 0, 1, 0, 0],
+                inputs: vec![2],
+                ..Module::default()
+            };
+            // The first routed note starts at phase zero. Direct notes
+            // would start at the second entry, which is silent.
+            let mut wave = vec![0; 32];
+            wave[0] = value;
+            module.chunks.insert(0, wave);
+            module
+        };
+        let modules = [output, generator(0, 128), router, generator(256, 64)];
+        let mut graph =
+            Graph::build(&modules, 48_000, 125, 256, &mut Budget::default(), 0).unwrap();
+        graph.event(
+            2,
+            0,
+            Kind::Note {
+                note: 49,
+                velocity: 129,
+            },
+        );
+        assert_eq!(graph.frame(), [-1., 0.5]);
+        graph.event(2, 0, Kind::Off);
+        assert_eq!(graph.frame(), [0.; 2]);
     }
 }

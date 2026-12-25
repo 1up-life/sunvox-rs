@@ -1,6 +1,6 @@
 #[cfg(target_family = "wasm")]
-fn main() {
-    panic!("The playback example needs a native audio device.");
+fn main() -> Result<(), &'static str> {
+    Err("The playback example needs a native audio device.")
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -16,22 +16,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) -> Result<cpal::Stream, cpal::Error> {
         let channels = usize::from(config.channels);
         let mut buffer = [[0.0; 2]; 1024];
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "1024 frames times a u16 channel count fits in usize on native targets"
+        )]
+        let block_samples = buffer.len() * channels;
         device.build_output_stream(
             config,
             move |output: &mut [T], _| {
-                for chunk in output.chunks_mut(buffer.len() * channels) {
-                    let stereo = &mut buffer[..chunk.len() / channels];
+                for chunk in output.chunks_mut(block_samples) {
+                    let frames = chunk.chunks_exact_mut(channels);
+                    let (stereo, _) = buffer.split_at_mut(frames.len());
                     player.render(stereo);
-                    for (frame, &[left, right]) in
-                        chunk.chunks_exact_mut(channels).zip(stereo.iter())
-                    {
+                    for (frame, &[left, right]) in frames.zip(stereo.iter()) {
                         // Leave headroom for peaks above full scale in the project.
-                        if channels == 1 {
-                            frame[0] = T::from_sample((0.375 * (left + right)).clamp(-1.0, 1.0));
-                        } else {
-                            frame[0] = T::from_sample((0.75 * left).clamp(-1.0, 1.0));
-                            frame[1] = T::from_sample((0.75 * right).clamp(-1.0, 1.0));
-                            frame[2..].fill(T::EQUILIBRIUM);
+                        if let [mono] = frame {
+                            *mono = T::from_sample((0.375 * (left + right)).clamp(-1.0, 1.0));
+                        } else if let [l, r, rest @ ..] = frame {
+                            *l = T::from_sample((0.75 * left).clamp(-1.0, 1.0));
+                            *r = T::from_sample((0.75 * right).clamp(-1.0, 1.0));
+                            rest.fill(T::EQUILIBRIUM);
                         }
                     }
                 }

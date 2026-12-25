@@ -46,10 +46,14 @@ fn check_container(project: &[u8]) -> Result<(), Error> {
     let mut has_version = false;
     let mut has_module = false;
     while !blocks.is_empty() {
-        let (header, rest) = blocks.split_at_checked(8).ok_or(Error::InvalidProject)?;
-        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let (tag, rest) = blocks
+            .split_first_chunk::<4>()
+            .ok_or(Error::InvalidProject)?;
+        let (length, rest) = rest.split_first_chunk().ok_or(Error::InvalidProject)?;
+        let size =
+            usize::try_from(u32::from_le_bytes(*length)).map_err(|_| Error::InvalidProject)?;
         blocks = rest.get(size..).ok_or(Error::InvalidProject)?;
-        match &header[..4] {
+        match tag {
             b"VERS" if size == 4 => has_version = true,
             b"SEND" if size == 0 => has_module = true,
             _ => {}
@@ -61,7 +65,7 @@ fn check_container(project: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// A stereo player. SunDog uses global state, so only one player can be
+/// A stereo player. `SunDog` uses global state, so only one player can be
 /// active in a process. Drop it to release the engine.
 #[derive(Debug)]
 pub struct Player {
@@ -72,15 +76,21 @@ impl Player {
     /// Start a project at the output sample rate in Hz. Playback loops by
     /// default. The input buffer can be dropped immediately after this call.
     ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported rate, invalid container, busy
+    /// engine or a project the engine cannot load.
+    ///
     /// # Safety
     ///
-    /// Supply a trusted, well-formed SunVox project. The native engine assumes
+    /// Supply a trusted, well-formed `SunVox` project. The native engine assumes
     /// valid pattern and module data. Malformed input can violate its memory
     /// safety assumptions even if the outer container passes validation.
     pub unsafe fn from_bytes(project: &[u8], sample_rate: u32) -> Result<Self, Error> {
         if !(44_100..=192_000).contains(&sample_rate) {
             return Err(Error::InvalidSampleRate);
         }
+        let rate = i32::try_from(sample_rate).map_err(|_| Error::InvalidSampleRate)?;
         check_container(project)?;
         if ACTIVE.swap(true, Ordering::Acquire) {
             return Err(Error::PlayerInUse);
@@ -89,7 +99,7 @@ impl Player {
         let mut file = project.to_vec();
         // SAFETY: the caller guarantees a valid project. We own the engine
         // lease and writable buffer for the duration of the synchronous load.
-        player.length = unsafe { sx_open(file.as_mut_ptr(), file.len(), sample_rate as i32) };
+        player.length = unsafe { sx_open(file.as_mut_ptr(), file.len(), rate) };
         if player.length == 0 {
             return Err(Error::LoadFailed);
         }
@@ -97,7 +107,8 @@ impl Player {
     }
 
     /// Nominal length of one pass through the project, in stereo frames.
-    pub fn length_frames(&self) -> u32 {
+    #[must_use]
+    pub const fn length_frames(&self) -> u32 {
         self.length
     }
 
@@ -114,6 +125,7 @@ impl Player {
     }
 
     /// Whether the sequencer has stopped. Effects can still ring out.
+    #[must_use]
     pub fn is_finished(&self) -> bool {
         // SAFETY: shared access only reads the single-threaded engine.
         unsafe { sx_finished() }
@@ -123,9 +135,16 @@ impl Player {
     /// Samples preserve the project's gain and may exceed ±1.0.
     pub fn render(&mut self, frames: &mut [[f32; 2]]) {
         for block in frames.chunks_mut(1024) {
+            #[allow(
+                clippy::as_conversions,
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                reason = "chunks_mut limits the native frame count to 1024, well within i32"
+            )]
+            let count = block.len() as i32;
             // SAFETY: the lease is unique, arrays are contiguous, and each
             // native call writes two floats per frame into this block.
-            unsafe { sx_render(block.as_mut_ptr().cast(), block.len() as i32) };
+            unsafe { sx_render(block.as_mut_ptr().cast(), count) };
         }
     }
 }

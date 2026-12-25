@@ -1,4 +1,4 @@
-//! Read saved modules and expand MetaModule control mappings before constructing DSP.
+//! Read saved modules and expand `MetaModule` control mappings before constructing DSP.
 use crate::blocks::{Block, invalid, number, text};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -6,7 +6,7 @@ use std::{
 };
 
 #[derive(Default)]
-pub(crate) struct Module {
+pub struct Module {
     pub kind: String,
     pub controls: Vec<i32>,
     pub relative: i32,
@@ -57,31 +57,33 @@ impl Module {
                     }
                     if tag == *b"SLNK" {
                         for link in links {
-                            match i32::from_le_bytes(*link) {
-                                -1 => (),
-                                n if n > 0 && !m.inputs.contains(&(n as usize)) => {
-                                    m.inputs.push(n as usize)
-                                }
-                                _ => return Err(invalid("Invalid or duplicate module source")),
+                            let source = i32::from_le_bytes(*link);
+                            if source == -1 {
+                                continue;
                             }
+                            let source = usize::try_from(source)
+                                .ok()
+                                .filter(|&n| n != 0 && !m.inputs.contains(&n))
+                                .ok_or_else(|| invalid("Invalid or duplicate module source"))?;
+                            m.inputs.push(source);
                         }
                     }
                 }
                 b"CVAL" => {
                     let value = number(data)?;
-                    if m.controls.len() >= 256 || !(0..=192000).contains(&value) {
+                    if m.controls.len() >= 256 || !(0..=192_000).contains(&value) {
                         return Err(invalid("Invalid module controller"));
                     }
                     m.controls.push(value);
                 }
                 b"CHNK" => {
-                    capacity = number(data)? as u32;
+                    capacity = number(data)?.cast_unsigned();
                     if capacity > 1024 {
                         return Err(invalid("Excessive chunk slots"));
                     }
                 }
                 b"CHNM" => {
-                    let id = number(data)? as u32;
+                    let id = number(data)?.cast_unsigned();
                     if pending || id >= capacity || m.chunks.contains_key(&id) {
                         return Err(invalid("Invalid or repeated chunk index"));
                     }
@@ -89,7 +91,8 @@ impl Module {
                     pending = true;
                 }
                 b"CHDT" if pending => {
-                    m.chunks.insert(chunk.unwrap(), data.to_owned());
+                    let id = chunk.ok_or_else(|| invalid("Missing chunk index"))?;
+                    m.chunks.insert(id, data.to_owned());
                     pending = false;
                 }
                 b"CHFF" | b"CHFR" if !pending => {
@@ -127,62 +130,65 @@ impl Module {
             .ok_or_else(|| invalid(format!("Missing {} chunk {id}", self.kind)))
     }
 
-    pub fn map_controls(&self, children: &mut [Module]) -> Result<usize> {
+    pub fn map_controls(&self, children: &mut [Self]) -> Result<usize> {
         let [volume, target, mode, bpm, speed, knobs @ ..] = self.controls.as_slice() else {
             return Err(invalid("Incomplete MetaModule controls"));
         };
+        let target = usize::try_from(*target)
+            .map_err(|_| invalid("Unsupported MetaModule clock, mode or target"))?;
         if *volume > 1024
             || *mode != 0
             || !(32..=512).contains(bpm)
             || !(1..=32).contains(speed)
-            || *target == 0
-            || *target as usize >= children.len()
+            || target == 0
+            || target >= children.len()
         {
             return Err(invalid("Unsupported MetaModule clock, mode or target"));
         }
+        let bad_map = || invalid("Invalid MetaModule control map");
         let count = self.chunk(2)?;
         let map = self.chunk(1)?;
-        if count.len() != 8
-            || number(&count[..4])? as usize != knobs.len()
-            || map.len() != 384
-            || knobs.len() > 96
-        {
-            return Err(invalid("Invalid MetaModule control map"));
+        let (length, rest) = count.split_first_chunk().ok_or_else(bad_map)?;
+        let length = usize::try_from(u32::from_le_bytes(*length)).map_err(|_| bad_map())?;
+        if rest.len() != 4 || length != knobs.len() || map.len() != 384 || knobs.len() > 96 {
+            return Err(bad_map());
         }
         for (bytes, &value) in map.as_chunks::<4>().0.iter().zip(knobs) {
             let [a, b, c, d] = *bytes;
-            let child = u16::from_le_bytes([a, b]) as usize;
-            let index = u16::from_le_bytes([c, d]) as usize;
+            let child = usize::from(u16::from_le_bytes([a, b]));
+            let index = usize::from(u16::from_le_bytes([c, d]));
             *children
                 .get_mut(child)
                 .and_then(|m| m.controls.get_mut(index))
                 .ok_or_else(|| invalid("Missing mapped control"))? = value;
         }
-        Ok(*target as usize)
+        Ok(target)
     }
 }
 
 // Control edges also impose an evaluation order. Walk disconnected components
 // as well, so a dormant feedback cycle cannot slip through the reader.
-pub(crate) fn sort(modules: &[Module]) -> Result<Vec<usize>> {
+pub fn sort(modules: &[Module]) -> Result<Vec<usize>> {
     fn visit(
         slot: usize,
         modules: &[Module],
         states: &mut [u8],
         order: &mut Vec<usize>,
     ) -> Result<()> {
-        if slot >= modules.len() || modules[slot].kind.is_empty() {
-            return Err(invalid("Link to absent SunVox module"));
-        }
-        match states[slot] {
+        let module = modules
+            .get(slot)
+            .filter(|m| !m.kind.is_empty())
+            .ok_or_else(|| invalid("Link to absent SunVox module"))?;
+        let missing = || invalid("Missing module state");
+        match states.get_mut(slot).ok_or_else(missing)? {
             1 => return Err(invalid("SunVox feedback cycle unsupported")),
             2 => return Ok(()),
-            _ => states[slot] = 1,
+            mark => *mark = 1,
         }
-        for &source in &modules[slot].inputs {
+        for &source in &module.inputs {
             visit(source, modules, states, order)?;
         }
-        states[slot] = 2;
+        *states.get_mut(slot).ok_or_else(missing)? = 2;
         order.push(slot);
         Ok(())
     }

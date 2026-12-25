@@ -15,7 +15,11 @@ pub struct Kicker {
 }
 
 impl Kicker {
-    /// SunVox pattern bytes use 49 for C4 and 0 or 129 for full velocity.
+    /// `SunVox` pattern bytes use 49 for C4 and 0 or 129 for full velocity.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "At 44100–192000 Hz duration is 5120–23552 frames, decay is positive and doubled decay fits u32. Pitch uses a widened u64 product."
+    )]
     pub fn new(rate: u32, note: u8, velocity: u8) -> Self {
         // The default 1/8-second release is measured in whole 1024-frame
         // blocks. Its initial slope is twice the final slope. Round the
@@ -26,12 +30,11 @@ impl Kicker {
 
         // C4 is 8363/32 Hz. The pitch grid quantizes frequency to 1/32 Hz,
         // then quantizes phase increments to four units per 2^21-unit turn.
-        let semitones = f64::from(note) - 49.;
-        let frequency = (8363. * (semitones / 12.).exp2()) as u64;
+        let frequency = crate::dsp::frequency(note);
         let pitch = 4 * (frequency * (TURN / 128) / u64::from(rate.max(1)));
         let gain = match velocity {
             0 => 1.,
-            v => f32::from(v - 1) / 128.,
+            v => (f32::from(v) - 1.) / 128.,
         };
         Self {
             age: 0,
@@ -45,8 +48,16 @@ impl Kicker {
 
     /// With zero attack the drum starts decaying immediately. Releasing
     /// the key leaves the tail playing.
-    pub fn release(&mut self) {}
+    #[allow(
+        clippy::unused_self,
+        reason = "Note-off is a per-voice operation, deliberately inert for a one-shot drum."
+    )]
+    pub const fn release(&self) {}
 
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "Before the knee, age × double decay is below PEAK. The voice stops aging at silence and the Q21 pitch product fits u64."
+    )]
     pub fn frame(&mut self) -> [f32; 2] {
         let level = if self.age < self.knee_frame {
             PEAK.saturating_sub(self.age * (2 * self.decay))
@@ -59,9 +70,14 @@ impl Kicker {
 
         // Pitch follows a 10-bit envelope, while gain has 16 bits. Round
         // the angle to f32 only after conversion from turns to radians.
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_precision_loss,
+            reason = "Q21 phase and turn length are exactly representable in f64."
+        )]
         let radians = std::f64::consts::TAU * self.angle as f64 / TURN as f64;
-        let amplitude = (level >> 14) as f32 / 65536.;
-        let sample = (radians as f32).sin() * amplitude * self.gain;
+        let amplitude = crate::dsp::sample(level >> 14) / 65536.;
+        let sample = crate::dsp::sample(radians).sin() * amplitude * self.gain;
         let step = self.pitch * u64::from(level >> 20) / 1024;
         self.angle = (self.angle + step) % TURN;
         self.age += 1;
@@ -82,7 +98,9 @@ mod tests {
         for _ in 2..4481 {
             kick.frame();
         }
-        assert!((0..2048).all(|_| kick.frame() == [0.; 2]));
+        for _ in 0..2048 {
+            assert_eq!(kick.frame(), [0.; 2]);
+        }
     }
 
     #[test]

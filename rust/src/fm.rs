@@ -17,7 +17,7 @@ pub struct Fm {
 }
 
 // Initialize the shared immutable sine table before the first audio callback.
-pub(super) fn prepare() {
+pub fn prepare() {
     std::sync::LazyLock::force(&SINE);
 }
 
@@ -25,13 +25,22 @@ impl Fm {
     /// Pattern note 49 is C4. Both 0 and 129 mean full velocity.
     pub fn new(rate: u32, note: u8, velocity: u8) -> Self {
         // Quantize the key to 1/32 Hz and tune the carrier an octave below it.
-        let semitones = f64::from(note) - 49.;
-        let frequency = (8363. * (semitones / 12.).exp2()) as u64;
+        let frequency = crate::dsp::frequency(note);
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::arithmetic_side_effects,
+            reason = "At note 120 the Q20 pitch is below 200000 and the intermediate product fits u64."
+        )]
         let pitch = (frequency * (TURN / 64) / u64::from(CLOCK)) as u32;
-        let level = if velocity == 0 { 128 } else { velocity - 1 };
+        let level = velocity.checked_sub(1).unwrap_or(128);
         Self {
             wave: &SINE,
             tick: 0,
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "The fixed numerator is below 2^32 and rate.max(1) is positive."
+            )]
             stride: u64::from(CLOCK) * FRACTION / u64::from(rate.max(1)),
             pitch,
             gain: f32::from(level) / 256.,
@@ -43,7 +52,12 @@ impl Fm {
     pub fn release(&mut self) {
         // The interpolator has already sounded part of the next source tick.
         let lookahead = u64::from(self.stride != FRACTION);
-        self.release_at = self.release_at.min(self.tick / FRACTION + lookahead);
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "Division by 65536 leaves room for the single lookahead tick."
+        )]
+        let release = self.tick / FRACTION + lookahead;
+        self.release_at = self.release_at.min(release);
     }
 
     pub fn frame(&mut self) -> [f32; 2] {
@@ -54,15 +68,34 @@ impl Fm {
             left
         } else {
             // Legacy 16-bit weights sum to 65535 but scale by 65536.
+            #[allow(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "Only the low 16 bits are used, exactly representable as f32."
+            )]
             let weight = (self.tick % FRACTION) as f32;
-            (left * (65535. - weight) + self.sample(time + 1) * weight) / 65536.
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "time is a u64 tick count divided by 65536, leaving room for one tick."
+            )]
+            let right = self.sample(time + 1);
+            (left * (65535. - weight) + right * weight) / 65536.
         };
         [value; 2]
     }
 
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "Q15 sine times level or depth fits i32. The shifted phase has 24 bits before modulation."
+    )]
     fn sample(&self, time: u64) -> f32 {
         // Both operators ramp to full level over 8192 ticks, decay to half
         // over another 8192, then release at one Q15 unit per tick.
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "Attack and decay branches bound the Q15 envelope to 0..=32768, including the peak."
+        )]
         let level = if time < ATTACK {
             4 * time
         } else if time < SUSTAIN {
@@ -76,12 +109,22 @@ impl Fm {
         }
         // Phase uses 12 of the 20 fractional bits. The default modulation
         // depth is 48/256 and is quantized before applying the modulator.
-        let phase = ((time as u32).wrapping_mul(self.pitch) >> 8) as i32;
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "Phase wraps modulo 2^32 by design. Higher time bits cannot affect the low product."
+        )]
+        let phase = ((time as u32).wrapping_mul(self.pitch) >> 8).cast_signed();
         let depth = 3 * level / 16;
-        let sine = |p: i32| i32::from(self.wave[p.rem_euclid(4096) as usize]);
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "Euclidean remainder selects one of the 4096 sine bins."
+        )]
+        let sine =
+            |p: i32| i32::from(self.wave[crate::dsp::frames(p.rem_euclid(4096).cast_unsigned())]);
         let shift = sine(phase) * depth / 32768;
         let wave = sine(phase + shift) * level;
-        wave as f32 * self.gain / (32768. * 32768.)
+        crate::dsp::sample(wave) * self.gain / (32768. * 32768.)
     }
 }
 
@@ -89,13 +132,20 @@ impl Fm {
 // point and a small residual, rounding both contributions of the
 // sine addition formula separately. This keeps all 4096 phase bins identical
 // on native and WASM where sinf can straddle a truncation boundary.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::arithmetic_side_effects,
+    reason = "Indices 0..4096 and the rounded grid fit both floats exactly. The Q15 table truncates sine toward zero."
+)]
 static SINE: std::sync::LazyLock<[i16; 4096]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|i| {
         let radians = i as f32 * std::f32::consts::TAU / 4096.;
         let coarse = ((i + 4) / 8) as f64 * (std::f64::consts::TAU / 512.);
         let (a, b) = coarse.sin_cos();
         let (x, y) = (f64::from(radians) - coarse).sin_cos();
-        let value = (a * y) as f32 + (b * x) as f32;
+        let value = crate::dsp::sample(a * y) + crate::dsp::sample(b * x);
         (value * 32767.) as i16
     })
 });
@@ -116,7 +166,9 @@ mod tests {
         for _ in 0..SUSTAIN {
             short.frame();
         }
-        assert!((0..512).all(|_| short.frame() == [0.; 2]));
+        for _ in 0..512 {
+            assert_eq!(short.frame(), [0.; 2]);
+        }
         assert!((0..512).any(|_| held.frame()[0].abs() > 0.1));
     }
 
@@ -153,7 +205,7 @@ mod tests {
                     }
                     prior = current;
                 }
-                let cycles = (8363. / 64.) * 2_f64.powf((f64::from(note) - 49.) / 12.);
+                let cycles = (8363. / 64.) * ((f64::from(note) - 49.) / 12.).exp2();
                 // The sustained FM waveform has four positive crossings per cycle.
                 assert!((f64::from(up) - 4. * cycles).abs() < 4.);
             }

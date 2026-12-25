@@ -1,6 +1,7 @@
-//! Live, device-independent synthesis of a bounded subset of SunVox projects.
+//! Live, device-independent synthesis of a bounded subset of `SunVox` projects.
 #![forbid(unsafe_code)]
 mod blocks;
+mod dsp;
 mod effects;
 mod fm;
 mod graph;
@@ -23,10 +24,19 @@ pub struct Project {
 }
 
 impl Project {
+    /// Load at 48 kHz.
+    ///
+    /// # Errors
+    /// Returns an error for malformed projects or unsupported features.
     pub fn load(bytes: &[u8]) -> io::Result<Self> {
         Self::at_rate(bytes, 48000)
     }
 
+    /// Prepare a project at the given output rate in Hz.
+    ///
+    /// # Errors
+    /// Returns an error for rates outside 44,100–192,000 Hz, malformed
+    /// projects, or unsupported features.
     pub fn at_rate(bytes: &[u8], rate: u32) -> io::Result<Self> {
         if !(44_100..=192_000).contains(&rate) {
             return Err(io::Error::new(
@@ -50,7 +60,7 @@ impl Project {
             return Err(blocks::invalid("SunVox timeline has no playable rows"));
         }
         graph::validate(&modules, &score.events)?;
-        let graph = Graph::build(modules, rate, file.bpm, file.volume, &mut budget, 0)?;
+        let graph = Graph::build(&modules, rate, file.bpm, file.volume, &mut budget, 0)?;
         Ok(Self {
             title: file.title,
             score,
@@ -58,23 +68,29 @@ impl Project {
         })
     }
 
+    #[must_use]
     pub fn title(&self) -> &str {
         &self.title
     }
-    pub fn frames(&self) -> usize {
+    #[must_use]
+    pub const fn frames(&self) -> usize {
         self.score.frames
     }
-    pub fn lines(&self) -> usize {
+    #[must_use]
+    pub const fn lines(&self) -> usize {
         self.score.lines
     }
     /// Counts of original patterns and placed clones, respectively.
-    pub fn patterns(&self) -> (usize, usize) {
+    #[must_use]
+    pub const fn patterns(&self) -> (usize, usize) {
         (self.score.originals, self.score.clones)
     }
-    pub fn into_samples(self) -> Stream {
+    #[must_use]
+    pub const fn into_samples(self) -> Stream {
         self.stream(false)
     }
-    pub fn stream(self, looping: bool) -> Stream {
+    #[must_use]
+    pub const fn stream(self, looping: bool) -> Stream {
         Stream {
             project: self,
             looping,
@@ -100,16 +116,21 @@ impl Stream {
 
     /// Return the length of the valid prefix. The remainder stays untouched.
     pub fn render(&mut self, output: &mut [[f32; 2]]) -> usize {
-        let mut written = 0;
-        for (target, sample) in output.iter_mut().zip(self) {
+        for (index, target) in output.iter_mut().enumerate() {
+            let Some(sample) = self.next() else {
+                return index;
+            };
             *target = sample;
-            written += 1;
         }
-        written
+        output.len()
     }
 }
 impl Iterator for Stream {
     type Item = [f32; 2];
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "Each increment follows a successful event lookup or a frame below the validated one-hour limit."
+    )]
     fn next(&mut self) -> Option<Self::Item> {
         if self.frame == self.project.frames() {
             if !self.looping {

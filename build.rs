@@ -1,23 +1,23 @@
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
-fn add_sources(build: &mut cc::Build, dir: &Path, extension: &str) {
-    let mut paths: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
+fn add_sources(build: &mut cc::Build, dir: &Path, extension: &str) -> io::Result<()> {
+    let mut paths: Vec<_> = fs::read_dir(dir)?
+        .map(|entry| entry.map(|file| file.path()))
+        .collect::<io::Result<_>>()?;
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            add_sources(build, &path, extension);
+            add_sources(build, &path, extension)?;
         } else if path.extension().is_some_and(|ext| ext == extension) {
             build.file(path);
         }
     }
+    Ok(())
 }
 
-fn main() {
-    if std::env::var("CARGO_CFG_TARGET_FAMILY").unwrap() == "wasm" {
-        return;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var("CARGO_CFG_TARGET_FAMILY")? == "wasm" {
+        return Ok(());
     }
     println!("cargo:rerun-if-changed=vendor");
     println!("cargo:rerun-if-changed=src/player.cpp");
@@ -56,8 +56,8 @@ fn main() {
     ] {
         build.define(flag, None);
     }
-    add_sources(&mut build, Path::new("vendor"), "cpp");
-    build.file("src/player.cpp").compile("sunvox_player");
+    add_sources(&mut build, Path::new("vendor"), "cpp")?;
+    build.file("src/player.cpp").try_compile("sunvox_player")?;
 
     let mut decoder = cc::Build::new();
     decoder
@@ -65,6 +65,7 @@ fn main() {
         .warnings(false)
         .opt_level(3)
         .debug(false);
-    add_sources(&mut decoder, tremor, "c");
-    decoder.compile("sunvox_tremor");
+    add_sources(&mut decoder, tremor, "c")?;
+    decoder.try_compile("sunvox_tremor")?;
+    Ok(())
 }

@@ -84,7 +84,7 @@ fn clock_and_pitch_are_per_project_and_outputs_stop_at_the_valid_prefix() {
     assert_eq!(original.render(&mut b), b.len());
     assert_eq!(a, b);
     let mut tail = [[3.; 2]; 23];
-    let mut last = original.skip(169344 - a.len() - 11);
+    let mut last = original.skip(169_344 - a.len() - 11);
     for target in &mut tail[..11] {
         *target = last.next().unwrap();
     }
@@ -117,8 +117,11 @@ fn fractional_tempo_keeps_subframe_tick_precision() {
     for rate in [44100, 48000] {
         let expected = (u64::from(rate) * 60 * 256 / 118 / 24) * 6 * 32 / 256;
         let project = Project::at_rate(&tune, rate).unwrap();
-        assert_eq!(project.frames(), expected as usize);
-        assert_eq!(project.into_samples().count(), expected as usize);
+        assert_eq!(project.frames(), usize::try_from(expected).unwrap());
+        assert_eq!(
+            project.into_samples().count(),
+            usize::try_from(expected).unwrap()
+        );
     }
 }
 
